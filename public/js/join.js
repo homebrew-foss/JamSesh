@@ -27,6 +27,9 @@ loadScript("https://unpkg.com/timesync/dist/timesync.min.js").then(() => {
 
 
     const FIXED_DELAY_MS = 400;
+    const SYNC_INTERVAL_MS = 2000;
+    const LATENCY_EMA_ALPHA = 0.3;
+    const DELAY_CHANGE_THRESHOLD_MS = 5;
 
     let ws;
     let clientId = null;
@@ -35,10 +38,6 @@ loadScript("https://unpkg.com/timesync/dist/timesync.min.js").then(() => {
     let startCall = false;
     const iceServers = [];
     let allParticipants = [];
-
-    // Stores the server-clock time at which the host sent the WebRTC offer.
-    // Used to compute one-way transit latency on the listener side.
-    let hostOfferServerTime = null;
 
     const BITRATE_LEVELS = {
         HIGH: 192000,   // 192 kbps 
@@ -168,13 +167,6 @@ loadScript("https://unpkg.com/timesync/dist/timesync.min.js").then(() => {
                 const answer = await pc.createAnswer();
                 await pc.setLocalDescription(answer);
 
-                // Record the server-clock time the host stamped on this offer.
-                // This is the anchor for computing one-way transit latency.
-                if (data.hostServerTime != null) {
-                    hostOfferServerTime = data.hostServerTime;
-                    console.log(`Host offer server time: ${hostOfferServerTime}, current server time: ${Date.now() + timeOffset}, latency ≈ ${(Date.now() + timeOffset) - hostOfferServerTime} ms`);
-                }
-
                 ws.send(JSON.stringify({
                     type: 'answer',
                     sdp: pc.localDescription,
@@ -249,6 +241,10 @@ loadScript("https://unpkg.com/timesync/dist/timesync.min.js").then(() => {
             }
 
             const peer = peerConnections[peerId];
+            if (peer && peer.syncInterval) {
+                clearInterval(peer.syncInterval);
+                peer.syncInterval = null;
+            }
             if (peer && peer.audioCtx) {
                 peer.audioCtx.close().catch(() => {});
             }
@@ -258,40 +254,40 @@ loadScript("https://unpkg.com/timesync/dist/timesync.min.js").then(() => {
             const maxDelaySec = Math.max(1, FIXED_DELAY_MS / 1000);
             const delayNode = audioCtx.createDelay(maxDelaySec);
 
-            // === Synchronized playback ===
-            // Goal: every listener plays the same audio packet at the same wall-clock
-            // moment, regardless of their individual network latency to the host.
-            //
-            // Algorithm:
-            //   latency   = server_time_now - hostOfferServerTime
-            //             = how long it took audio data to travel host → this listener
-            //   delayMs   = FIXED_DELAY_MS - latency
-            //             = how long this listener must buffer live audio in DelayNode
-            //
-            // If latency >= FIXED_DELAY_MS the listener is already behind; play with 0ms buffer.
-
-            const serverTimeNow = Date.now() + timeOffset;
-            const latency = (hostOfferServerTime != null)
-                ? Math.max(0, serverTimeNow - hostOfferServerTime)
-                : 0;
-            const delayMs = Math.max(0, FIXED_DELAY_MS - latency);
-            const delaySec = Math.min(maxDelaySec, delayMs / 1000);
-
-            delayNode.delayTime.setValueAtTime(delaySec, audioCtx.currentTime);
+            // Start at the full target delay while ICE/RTP stabilizes, then adjust
+            // dynamically from steady-state WebRTC stats instead of offer handshake time.
+            const initialDelaySec = Math.min(maxDelaySec, FIXED_DELAY_MS / 1000);
+            delayNode.delayTime.setValueAtTime(initialDelaySec, audioCtx.currentTime);
             source.connect(delayNode);
             delayNode.connect(audioCtx.destination);
 
             if (peer) {
                 peer.audioCtx = audioCtx;
                 peer.delayNode = delayNode;
+                peer.prevJitterBufferDelay = null;
+                peer.prevJitterBufferEmittedCount = null;
+                peer.smoothedLatencyMs = null;
+                peer.lastAppliedDelayMs = FIXED_DELAY_MS;
+                peer.syncInterval = setInterval(() => {
+                    updateAudioSyncDelay(peerId);
+                }, SYNC_INTERVAL_MS);
             }
 
-            console.log(`[sync] hostOfferServerTime=${hostOfferServerTime}, serverTimeNow=${serverTimeNow}, latency=${latency}ms, delayMs=${delayMs}ms`);
-            console.log(`[sync] Applied ${delayMs}ms DelayNode buffer (latency was ${latency}ms).`);
+            console.log(`[sync] Applied initial ${FIXED_DELAY_MS}ms DelayNode buffer; polling steady-state RTT every ${SYNC_INTERVAL_MS}ms.`);
+            if (pc.connectionState === 'connected') {
+                updateAudioSyncDelay(peerId);
+            }
         }
 
         pc.onconnectionstatechange = () => {
             console.log(`Peer Connection State for ${peerId}:`, pc.connectionState);
+            const peer = peerConnections[peerId];
+            if (pc.connectionState === 'connected' && peer?.delayNode) {
+                updateAudioSyncDelay(peerId);
+            } else if ((pc.connectionState === 'failed' || pc.connectionState === 'closed') && peer?.syncInterval) {
+                clearInterval(peer.syncInterval);
+                peer.syncInterval = null;
+            }
         }; // simplified
 
         pc.onicecandidate = event => {
@@ -306,6 +302,115 @@ loadScript("https://unpkg.com/timesync/dist/timesync.min.js").then(() => {
         };
 
         return pc;
+    }
+
+    async function measureSteadyStateAudioLatencyMs(pc, peer) {
+        const stats = await pc.getStats();
+        let selectedPairId = null;
+        let inboundAudio = null;
+        let fallbackPair = null;
+
+        stats.forEach(report => {
+            if (report.type === 'transport' && report.selectedCandidatePairId) {
+                selectedPairId = report.selectedCandidatePairId;
+            } else if (report.type === 'inbound-rtp' && (report.kind === 'audio' || report.mediaType === 'audio')) {
+                inboundAudio = report;
+            } else if (
+                report.type === 'candidate-pair' &&
+                report.state === 'succeeded' &&
+                Number.isFinite(report.currentRoundTripTime)
+            ) {
+                if (!fallbackPair || report.nominated) {
+                    fallbackPair = report;
+                }
+            }
+        });
+
+        const selectedPair = selectedPairId ? stats.get(selectedPairId) : null;
+        const activePair = (selectedPair && Number.isFinite(selectedPair.currentRoundTripTime))
+            ? selectedPair
+            : fallbackPair;
+
+        if (!activePair || !Number.isFinite(activePair.currentRoundTripTime)) {
+            return null;
+        }
+
+        const oneWayNetworkMs = (activePair.currentRoundTripTime * 1000) / 2;
+        let jitterBufferMs = 0;
+
+        if (
+            inboundAudio &&
+            Number.isFinite(inboundAudio.jitterBufferDelay) &&
+            Number.isFinite(inboundAudio.jitterBufferEmittedCount) &&
+            inboundAudio.jitterBufferEmittedCount > 0
+        ) {
+            const jbDelay = inboundAudio.jitterBufferDelay;
+            const jbCount = inboundAudio.jitterBufferEmittedCount;
+
+            if (
+                peer.prevJitterBufferDelay != null &&
+                peer.prevJitterBufferEmittedCount != null &&
+                jbCount > peer.prevJitterBufferEmittedCount &&
+                jbDelay >= peer.prevJitterBufferDelay
+            ) {
+                jitterBufferMs = ((jbDelay - peer.prevJitterBufferDelay) / (jbCount - peer.prevJitterBufferEmittedCount)) * 1000;
+            } else if (peer.prevJitterBufferEmittedCount == null) {
+                jitterBufferMs = (jbDelay / jbCount) * 1000;
+            } else {
+                jitterBufferMs = 0;
+            }
+
+            peer.prevJitterBufferDelay = jbDelay;
+            peer.prevJitterBufferEmittedCount = jbCount;
+        } else if (inboundAudio && Number.isFinite(inboundAudio.jitter)) {
+            jitterBufferMs = inboundAudio.jitter * 1000;
+        }
+
+        return {
+            totalLatencyMs: Math.max(0, oneWayNetworkMs + jitterBufferMs),
+            oneWayNetworkMs,
+            jitterBufferMs
+        };
+    }
+
+    async function updateAudioSyncDelay(peerId) {
+        const peer = peerConnections[peerId];
+        if (!peer || !peer.pc || !peer.delayNode || !peer.audioCtx || peer.audioCtx.state === 'closed') {
+            return;
+        }
+
+        let sample;
+        try {
+            sample = await measureSteadyStateAudioLatencyMs(peer.pc, peer);
+        } catch (e) {
+            console.warn(`[sync] Failed to read WebRTC stats for ${peerId}:`, e);
+            return;
+        }
+
+        if (!sample) {
+            return;
+        }
+
+        peer.smoothedLatencyMs = (peer.smoothedLatencyMs == null)
+            ? sample.totalLatencyMs
+            : (LATENCY_EMA_ALPHA * sample.totalLatencyMs) + ((1 - LATENCY_EMA_ALPHA) * peer.smoothedLatencyMs);
+
+        const maxDelaySec = Math.max(1, FIXED_DELAY_MS / 1000);
+        const targetDelayMs = Math.max(0, FIXED_DELAY_MS - peer.smoothedLatencyMs);
+        const targetDelaySec = Math.min(maxDelaySec, targetDelayMs / 1000);
+
+        if (peer.lastAppliedDelayMs != null && Math.abs(targetDelayMs - peer.lastAppliedDelayMs) < DELAY_CHANGE_THRESHOLD_MS) {
+            return;
+        }
+
+        peer.delayNode.delayTime.setTargetAtTime(targetDelaySec, peer.audioCtx.currentTime, 0.1);
+        peer.lastAppliedDelayMs = targetDelayMs;
+
+        console.log(
+            `[sync] Steady-state latency=${sample.totalLatencyMs.toFixed(1)}ms ` +
+            `(network=${sample.oneWayNetworkMs.toFixed(1)}ms, jitterBuffer=${sample.jitterBufferMs.toFixed(1)}ms, ` +
+            `smoothed=${peer.smoothedLatencyMs.toFixed(1)}ms) -> delayMs=${targetDelayMs.toFixed(1)}ms`
+        );
     }
 
     // set a new bitrate for a specific peer
